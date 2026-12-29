@@ -48,6 +48,13 @@ management:
   metrics:
     tags:
       application: ${spring.application.name}
+    # Histogrammes pour calculer p95/p99 côté Prometheus (critère de charge : p95 ≤ 500 ms).
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+        spring.kafka.listener: true
+      slo:
+        http.server.requests: 100ms,250ms,500ms,1s
 
 logging:
   structured:
