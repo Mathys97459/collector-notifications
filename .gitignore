@@ -1,0 +1,21 @@
+# Journaux et résultats locaux
+*.log
+resultats-*.log
+
+# Builds
+target/
+build/
+dist/
+node_modules/
+
+# Environnements et secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Éditeurs
+.idea/
+.vscode/
+*.iml
+.DS_Store
