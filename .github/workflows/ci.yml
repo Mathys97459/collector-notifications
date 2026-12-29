@@ -1,0 +1,117 @@
+# Intégration et livraison continues du service notifications.
+# Étapes : build et tests (unitaires, intégration Kafka embarqué, API sécurisée),
+# analyse SonarQube Cloud avec quality gate bloquant, scan des dépendances,
+# construction de l'image, scan de l'image, publication sur GHCR depuis main.
+name: CI notifications
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SERVICE: notifications
+  IMAGE: ghcr.io/mathys97459/collector-notifications
+  # OSV-Scanner (Google) : binaire figé et vérifié par empreinte.
+  # Trivy est écarté : ses actions GitHub ont été compromises en mars 2026 (CVE-2026-33634).
+  OSV_SCANNER_VERSION: v2.8.1
+  OSV_SCANNER_SHA256: 57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f
+
+jobs:
+  build-tests:
+    name: Build et tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # historique complet pour SonarQube Cloud (nouveau code)
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: Compiler et lancer les tests (unitaires et intégration)
+        run: mvn -B -ntp verify
+
+      - name: Analyse SonarQube Cloud (quality gate bloquant)
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        if: env.SONAR_TOKEN != ''
+        run: >
+          mvn -B -ntp org.sonarsource.scanner.maven:sonar-maven-plugin:5.1.0.4751:sonar
+          -Dsonar.qualitygate.wait=true
+
+      - name: Rapports de tests
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rapports-tests
+          path: |
+            target/surefire-reports/
+            target/site/jacoco/
+
+      - name: Conserver le jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: jar
+          path: target/${{ env.SERVICE }}-*.jar
+          retention-days: 3
+
+  scan-dependances:
+    name: Scan des dépendances
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Installer OSV-Scanner
+        run: |
+          curl -sSLo osv-scanner "https://github.com/google/osv-scanner/releases/download/${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SCANNER_SHA256}  osv-scanner" | sha256sum -c -
+          chmod +x osv-scanner && sudo mv osv-scanner /usr/local/bin/
+      - name: Vulnérabilités connues des dépendances Maven (bloquant)
+        run: osv-scanner scan source --recursive .
+
+  image:
+    name: Image de conteneur
+    needs: [build-tests, scan-dependances]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: jar
+          path: target
+      - name: Construire l'image
+        run: docker build -t "${IMAGE}:${GITHUB_SHA::12}" .
+      - name: Installer OSV-Scanner
+        run: |
+          curl -sSLo osv-scanner "https://github.com/google/osv-scanner/releases/download/${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SCANNER_SHA256}  osv-scanner" | sha256sum -c -
+          chmod +x osv-scanner && sudo mv osv-scanner /usr/local/bin/
+      - name: Vulnérabilités de l'image (rapport)
+        # Non bloquant : l'image de base JRE porte des failles que nous ne corrigeons pas nous-mêmes.
+        # Elles alimentent le plan de remédiation.
+        continue-on-error: true
+        run: osv-scanner scan image "${IMAGE}:${GITHUB_SHA::12}"
+      - name: Publier l'image sur GHCR (main uniquement)
+        if: github.ref == 'refs/heads/main'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker tag "${IMAGE}:${GITHUB_SHA::12}" "${IMAGE}:latest"
+          docker push "${IMAGE}:${GITHUB_SHA::12}"
+          docker push "${IMAGE}:latest"
